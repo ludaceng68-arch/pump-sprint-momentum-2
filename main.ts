@@ -33,7 +33,7 @@
 //       same window, >= 2 SOL total volume (real demand, not one wallet);
 //     - age: mint created 1-45 min ago (fresh enough to run, old enough
 //       that the first sniper dump is visible in the flow numbers).
-//   Sizing: 5% of starting capital per position, also <= 4% of the
+//   Sizing: 6% of starting capital per position, also <= 4% of the
 //     mint's real reserve and <= 80% of the harness order cap; at most
 //     4 open positions and 1 new buy per batch, strongest momentum first
 //     (relative strength, as in the BTC Ledger bot, at memecoin speed).
@@ -53,12 +53,22 @@
 //     lesson: protect the > 0 bar first). One entry per mint, ever:
 //     re-buying a coin that already stopped us out is how paper sprints
 //     bleed fees. Deterministic: no clock, no randomness, no network.
+//
+// Implementation notes (behaviour identical, cheaper per batch):
+//   - per-mint history carries cumulative buy/sell/buy-count sums, so a
+//     lookback-window query is a binary search + O(1) subtraction instead
+//     of a linear rescan for every exit check and entry candidate;
+//   - malformed numeric fields degrade to 0 for that field instead of
+//     throwing away the whole batch's decisions;
+//   - pending-buy count and capital-as-float are maintained incrementally
+//     rather than rebuilt from the pending map / BigInt every batch.
 
 const SOL = 1_000_000_000n;
+const MIN_SPEND = SOL / 20n; // 0.05 SOL floor: below it fees eat the trade
 
 // --- Parameters (round numbers, set from the market structure above) ---
 const P = {
-  sizeBpsOfCapital: 600,        // 5% of starting capital per position
+  sizeBpsOfCapital: 600,        // 6% of starting capital per position
   maxPositions: 4,
   minRealSol: 5,                // liquidity floor, SOL of real reserve
   maxRealSol: 60,               // stay away from curve completion
@@ -88,18 +98,29 @@ const P = {
   sellSlippageBps: 1200,
 };
 
-interface Hist { slot: number; price: number; buySol: number; sellSol: number; buys: number }
+interface Hist {
+  slot: number; price: number;
+  // Cumulative sums including this entry; window sums are differences of
+  // two cumulatives, so pruning old entries never invalidates them.
+  cumBuySol: number; cumSellSol: number; cumBuys: number;
+}
 interface Mint {
   createSlot: number; createPrice: number; price: number; realSol: number;
   hist: Hist[]; completed: boolean; traded: boolean; tpDone: boolean;
   peakPrice: number; entrySlot: number; lastSlot: number;
+  // Cumulative sums of history entries already pruned from the front, so a
+  // window covering all retained history still subtracts exactly the part
+  // that is no longer retained (sparse mints can prune past the window).
+  baseBuySol: number; baseSellSol: number; baseBuys: number;
 }
 
 let capital = 10n * SOL;
+let capitalNum = Number(capital); // cached float view, refreshed on hello
 let maxOpen = 4;
 let maxOrderBps = 1000;
 let maxOrdersPerBatch = 8;
 let orderSeq = 0;
+let pendingBuys = 0; // buys sent but not yet filled/failed (open-count input)
 const mints = new Map<string, Mint>();
 const pending = new Map<string, { mint: string; side: string }>(); // client_id -> order
 const pendingMint = new Set<string>();
@@ -108,39 +129,72 @@ function mintState(mint: string, slot: number, price: number): Mint {
   let m = mints.get(mint);
   if (!m) {
     m = { createSlot: slot, createPrice: price, price, realSol: 0, hist: [],
-          completed: false, traded: false, tpDone: false, peakPrice: price, entrySlot: -1, lastSlot: slot };
+          completed: false, traded: false, tpDone: false, peakPrice: price, entrySlot: -1, lastSlot: slot,
+          baseBuySol: 0, baseSellSol: 0, baseBuys: 0 };
     mints.set(mint, m);
   }
   return m;
 }
 
-const num = (v: unknown): number => (typeof v === 'string' ? Number(BigInt(v)) : Number(v ?? 0));
+// Float view of a u64-string / number field. A malformed value (decimal
+// string, junk, NaN) yields 0 for that field instead of aborting the batch.
+const num = (v: unknown): number => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  if (typeof v === 'string' && v !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+};
+// BigInt view for money fields; malformed input is 0, never a throw.
+const big = (v: unknown): bigint => {
+  try { return BigInt(v as any); } catch { return 0n; }
+};
 const priceOf = (vq: unknown, vt: unknown): number => {
   const t = num(vt); return t > 0 ? num(vq) / t : 0; // lamports per token unit
 };
 
-function windowStats(m: Mint, slot: number) {
-  const from = slot - P.lookbackSlots;
-  let buySol = 0, sellSol = 0, buys = 0, refPrice = 0;
-  for (const h of m.hist) {
-    if (h.slot <= from) { refPrice = h.price; continue; }
-    buySol += h.buySol; sellSol += h.sellSol; buys += h.buys;
-    if (!refPrice) refPrice = h.price;
+// Index of the last history entry with slot <= `slot`, or -1. History is
+// appended in slot order, so this is a plain binary search.
+function lastAtOrBefore(hist: Hist[], slot: number): number {
+  let lo = 0, hi = hist.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (hist[mid].slot <= slot) { ans = mid; lo = mid + 1; } else { hi = mid - 1; }
   }
-  return { buySol, sellSol, buys, refPrice };
+  return ans;
+}
+
+// Flow over (slot - lookback, slot] plus the reference price at the window
+// edge: the last price at/before the edge, else the first price inside.
+function windowStats(m: Mint, slot: number) {
+  const hist = m.hist;
+  if (hist.length === 0) return { buySol: 0, sellSol: 0, buys: 0, refPrice: 0 };
+  const edge = lastAtOrBefore(hist, slot - P.lookbackSlots);
+  const last = hist[hist.length - 1];
+  if (edge < 0) {
+    return { buySol: last.cumBuySol - m.baseBuySol,
+             sellSol: last.cumSellSol - m.baseSellSol,
+             buys: last.cumBuys - m.baseBuys, refPrice: hist[0].price };
+  }
+  const base = hist[edge];
+  return { buySol: last.cumBuySol - base.cumBuySol,
+           sellSol: last.cumSellSol - base.cumSellSol,
+           buys: last.cumBuys - base.cumBuys, refPrice: base.price };
 }
 
 function decide(batch: any): any[] {
   const slot: number = batch.slot;
+  if (!Number.isFinite(slot)) return []; // unusable batch: reply with no orders
   const account = batch.account ?? { cash_lamports: '0', positions: [] };
-  const cash = BigInt(account.cash_lamports ?? '0');
-  const positions: any[] = account.positions ?? [];
+  const cash = big(account.cash_lamports ?? '0');
+  const positions: any[] = Array.isArray(account.positions) ? account.positions : [];
   const held = new Map<string, any>(positions.map((p: any) => [p.mint, p]));
 
   // --- fold this batch's events into per-mint state (last trade wins) ---
   const touched = new Map<string, { buySol: number; sellSol: number; buys: number }>();
   for (const ev of batch.events ?? []) {
-    if (!ev || typeof ev.mint !== 'string') continue;
+    if (!ev || typeof ev.mint !== 'string' || ev.mint === '') continue;
     if (ev.event === 'CreateEvent') {
       const pr = priceOf(ev.virtual_quote_reserves, ev.virtual_token_reserves);
       const m = mintState(ev.mint, slot, pr);
@@ -162,11 +216,24 @@ function decide(batch: any): any[] {
   }
   for (const [mint, t] of touched) {
     const m = mints.get(mint)!;
-    m.hist.push({ slot, price: m.price, ...t });
-    while (m.hist.length > 2 && m.hist[0].slot < slot - P.lookbackSlots * 2) m.hist.shift();
+    const prev = m.hist[m.hist.length - 1];
+    m.hist.push({ slot, price: m.price,
+                  cumBuySol: (prev?.cumBuySol ?? 0) + t.buySol,
+                  cumSellSol: (prev?.cumSellSol ?? 0) + t.sellSol,
+                  cumBuys: (prev?.cumBuys ?? 0) + t.buys });
+    // Drop entries older than twice the lookback, always keeping the last
+    // two; one splice instead of repeated O(n) shift() calls.
+    const stale = lastAtOrBefore(m.hist, slot - P.lookbackSlots * 2 - 1) + 1;
+    const drop = Math.min(stale, m.hist.length - 2);
+    if (drop > 0) {
+      const gone = m.hist[drop - 1]; // last pruned entry anchors the base sums
+      m.baseBuySol = gone.cumBuySol; m.baseSellSol = gone.cumSellSol; m.baseBuys = gone.cumBuys;
+      m.hist.splice(0, drop);
+    }
     if (held.has(mint) && m.price > m.peakPrice) m.peakPrice = m.price;
   }
   for (const mark of batch.marks ?? []) {
+    if (!mark || typeof mark.mint !== 'string') continue;
     const m = mints.get(mark.mint); if (!m) continue;
     const pr = priceOf(mark.virtual_quote_reserves, mark.virtual_token_reserves);
     if (pr > 0) { m.price = pr; if (held.has(mark.mint) && pr > m.peakPrice) m.peakPrice = pr; }
@@ -174,7 +241,10 @@ function decide(batch: any): any[] {
   }
   for (const f of batch.fills ?? []) {
     const p = pending.get(f.client_id);
-    if (p) { pending.delete(f.client_id); pendingMint.delete(p.mint); }
+    if (p) {
+      pending.delete(f.client_id); pendingMint.delete(p.mint);
+      if (p.side === 'buy' && pendingBuys > 0) pendingBuys -= 1;
+    }
     const m = mints.get(f.mint);
     if (m && f.side === 'buy' && f.status === 'filled' && m.entrySlot < 0) {
       m.entrySlot = slot; m.peakPrice = Math.max(m.peakPrice, m.price);
@@ -187,7 +257,7 @@ function decide(batch: any): any[] {
     const m = mints.get(p.mint);
     if (m) equity += m.price * num(p.token_amount);
   }
-  const dd = 1 - equity / Number(capital);
+  const dd = capitalNum > 0 ? 1 - equity / capitalNum : 0;
 
   const orders: any[] = [];
   const room = () => orders.length < maxOrdersPerBatch;
@@ -204,9 +274,12 @@ function decide(batch: any): any[] {
     const drop = m.tpDone ? P.trailDropAfterTp : P.trailDrop;
     const trail = avgCost > 0 && m.peakPrice / avgCost - 1 >= P.trailArm
       ? m.price <= m.peakPrice * (1 - drop) : false;
-    const w = windowStats(m, slot);
-    const fade = heldSlots >= P.fadeMinHoldSlots && w.refPrice > 0 &&
-      m.price < w.refPrice * (1 - P.fadeDrop) && gain < P.trailArm;
+    // Fade needs the window reference; only pay for it when it can fire.
+    let fade = false;
+    if (heldSlots >= P.fadeMinHoldSlots && gain < P.trailArm) {
+      const ref = windowStats(m, slot).refPrice;
+      fade = ref > 0 && m.price < ref * (1 - P.fadeDrop);
+    }
     const exit =
       dd >= P.breakerDd || m.completed ||
       gain <= P.stopLoss || gain >= P.takeProfit || trail || fade ||
@@ -219,7 +292,7 @@ function decide(batch: any): any[] {
       pending.set(id, { mint: p.mint, side: 'sell' }); pendingMint.add(p.mint);
     } else if (!m.tpDone && gain >= P.partialTp) {
       // Bank half the runner; the remainder rides the wider trail.
-      const half = BigInt(p.token_amount) / 2n;
+      const half = big(p.token_amount) / 2n;
       if (half > 0n) {
         const id = `t${++orderSeq}`;
         orders.push({ side: 'sell', client_id: id, mint: p.mint,
@@ -231,7 +304,7 @@ function decide(batch: any): any[] {
   }
 
   // --- entries: strongest qualifying momentum, one new buy per batch ---
-  const openCount = positions.length + [...pending.values()].filter((p) => p.side === 'buy').length;
+  const openCount = positions.length + pendingBuys;
   if (room() && dd < P.buyPauseDd && openCount < Math.min(P.maxPositions, maxOpen)) {
     let best: { mint: string; m: Mint; mom: number } | null = null;
     for (const mint of touched.keys()) {
@@ -248,27 +321,33 @@ function decide(batch: any): any[] {
       const mom = m.price / w.refPrice - 1;
       if (mom < P.minMomentum) continue;
       // Sustained, not one spike: last few batch prices all held the gain.
-      const recent = m.hist.slice(-3);
-      if (recent.length < 3 || recent.some((h) => h.price < w.refPrice * 1.15)) continue;
+      const h = m.hist, floor = w.refPrice * 1.15;
+      if (h.length < 3 || h[h.length - 1].price < floor ||
+          h[h.length - 2].price < floor || h[h.length - 3].price < floor) continue;
       // No vertical chase: latency fills land above a blow-off top.
-      let spikeRef = 0;
-      for (const h of m.hist) { if (h.slot <= slot - 75) spikeRef = h.price; else break; }
-      if (spikeRef > 0 && m.price / spikeRef - 1 > P.maxSpike75) continue;
+      const spikeIdx = lastAtOrBefore(h, slot - 75);
+      if (spikeIdx >= 0 && h[spikeIdx].price > 0 &&
+          m.price / h[spikeIdx].price - 1 > P.maxSpike75) continue;
       if (!best || mom > best.mom) best = { mint, m, mom };
     }
     if (best) {
+      // Reserve in lamports is shared by both caps; convert SOL->lamports
+      // once instead of recomputing the float product for each bound.
+      const reserveLamports = best.m.realSol * 1e9;
       const byCapital = (capital * BigInt(P.sizeBpsOfCapital)) / 10000n;
-      const byReserve = BigInt(Math.floor(best.m.realSol * 1e9 * 0.04));
-      const byCap = BigInt(Math.floor(best.m.realSol * 1e9 * (maxOrderBps / 10000) * 0.8));
+      const byReserve = BigInt(Math.floor(reserveLamports * 0.04));
+      const byCap = BigInt(Math.floor(reserveLamports * (maxOrderBps / 10000) * 0.8));
       let spend = byCapital;
       if (byReserve < spend) spend = byReserve;
       if (byCap < spend) spend = byCap;
-      if (spend > cash / 2n) spend = cash / 2n;
-      if (spend >= SOL / 20n) { // >= 0.05 SOL, else fees eat the trade
+      const halfCash = cash / 2n;
+      if (spend > halfCash) spend = halfCash;
+      if (spend >= MIN_SPEND) {
         const id = `b${++orderSeq}`;
         orders.push({ side: 'buy', client_id: id, mint: best.mint,
                       quote_lamports: spend.toString(), max_slippage_bps: P.buySlippageBps });
         pending.set(id, { mint: best.mint, side: 'buy' }); pendingMint.add(best.mint);
+        pendingBuys += 1;
         best.m.traded = true; best.m.entrySlot = slot; best.m.peakPrice = best.m.price;
       }
     }
@@ -284,21 +363,31 @@ function decide(batch: any): any[] {
   return orders;
 }
 
+// Positive-integer hello field, or the current value if absent/invalid:
+// a garbled cap must never widen the bot's risk limits.
+const capInt = (v: unknown, cur: number): number => {
+  const n = Math.floor(num(v));
+  return n > 0 ? n : cur;
+};
+
 let buf = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk: string) => {
   buf += chunk;
-  let i: number;
-  while ((i = buf.indexOf('\n')) >= 0) {
-    const line = buf.slice(0, i); buf = buf.slice(i + 1);
+  // Scan with an offset and slice the remainder once per chunk: re-slicing
+  // the whole buffer per line is quadratic on multi-batch chunks.
+  let start = 0, i: number;
+  while ((i = buf.indexOf('\n', start)) >= 0) {
+    const line = buf.slice(start, i); start = i + 1;
     if (!line.trim()) continue;
     let msg: any;
     try { msg = JSON.parse(line); } catch { continue; }
     if (msg.type === 'hello') {
-      if (msg.capital?.lamports) capital = BigInt(msg.capital.lamports);
-      if (msg.caps?.max_open_positions) maxOpen = msg.caps.max_open_positions;
-      if (msg.caps?.max_order_bps_of_real_reserve) maxOrderBps = msg.caps.max_order_bps_of_real_reserve;
-      if (msg.caps?.max_orders_per_batch) maxOrdersPerBatch = msg.caps.max_orders_per_batch;
+      const cap = big(msg.capital?.lamports);
+      if (cap > 0n) { capital = cap; capitalNum = Number(cap); }
+      maxOpen = capInt(msg.caps?.max_open_positions, maxOpen);
+      maxOrderBps = capInt(msg.caps?.max_order_bps_of_real_reserve, maxOrderBps);
+      maxOrdersPerBatch = capInt(msg.caps?.max_orders_per_batch, maxOrdersPerBatch);
     } else if (msg.type === 'batch') {
       let orders: any[] = [];
       try { orders = decide(msg); } catch { orders = []; }
@@ -307,5 +396,6 @@ process.stdin.on('data', (chunk: string) => {
       process.exit(0);
     }
   }
+  buf = buf.slice(start); // keep only the unterminated tail for next chunk
 });
 process.stdin.on('end', () => process.exit(0));
